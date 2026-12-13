@@ -14,6 +14,7 @@
 
 import type {
   AtTarget,
+  DeliveryMode,
   OutboundPlan,
   PeerIdentity,
 } from "./types.generated.js";
@@ -146,6 +147,149 @@ export type TurnEvent =
   | { type: "progress"; turnId: string; text: string }
   | { type: "final"; turnId: string; text: string }
   | { type: "error"; turnId: string; error: TurnError };
+
+/** Outbound cache key for adapter-level resend deduplication. */
+export interface OutboundDedupKey {
+  chatId: string;
+  messageId: string;
+  deliveryMode: DeliveryMode;
+}
+
+/**
+ * Channel Adapter: transport-only Feishu outbound boundary. It owns plain text
+ * vs card rendering, real `<at>` rendering, `msg_type`, and the short-lived
+ * outbound resend cache. It must not own peer session lifecycle or relay rules.
+ */
+export interface ChannelAdapter {
+  readonly nodeId: string;
+  readonly appId: string;
+
+  /**
+   * Send a `text_relay` plan as Feishu plain text (`msg_type=text`):
+   * the adapter renders `plan.at` into a real
+   * `<at user_id="{at.openId}">{at.displayName}</at>` tag (interactive cards
+   * do not trigger peer @ callbacks), then appends `body` and `footer`.
+   * `plan.body` is tag-free and MUST be sent verbatim.
+   */
+  sendPlainTextRelay(chatId: string, plan: TextRelayPlan): Promise<void>;
+
+  /**
+   * Send a `card_report` plan as a rich Card 2.0 to the human owner. The card
+   * MUST NOT contain an `<at>` tag; `body` and `footer` come from the plan.
+   */
+  sendOwnerReportCard(chatId: string, plan: CardReportPlan): Promise<void>;
+
+  /**
+   * Send the `[PEER_STOP]` control frame. `plan` MUST be a `text_relay` plan
+   * whose body is exactly `[PEER_STOP]`; the adapter renders
+   * `<at user_id="{at.openId}">{at.displayName}</at>\n[PEER_STOP]` as one
+   * plain-text message.
+   */
+  sendPeerStop(chatId: string, plan: PeerStopPlan): Promise<void>;
+
+  /** Record an outbound plan for Adapter-side resend deduplication. */
+  recordOutboundMessage?(key: OutboundDedupKey): void;
+
+  /** Return true when this outbound key has already been cached by the Adapter. */
+  hasOutboundMessage?(key: OutboundDedupKey): boolean;
+}
+
+/** Read-only tool surface probed for the peer session. */
+export interface ProbedToolSurface {
+  readOnly: boolean;
+  writeTools: string[];
+  executionTools: string[];
+  approvalTools: string[];
+}
+
+/** Permission request used when a peer session is prepared. */
+export interface PeerPermissionRequest {
+  agentPreset?: string;
+  permissionPreset?: string;
+  readOnly: boolean;
+}
+
+/** Permission resolution returned by the host bridge. */
+export interface PermissionResolution {
+  readOnly: boolean;
+  approved: boolean;
+  reason: string;
+}
+
+/** Archived session descriptor used by session recovery and rollback. */
+export interface SessionArchive {
+  sessionId: string;
+  sessionKey: string;
+  archivedAt: string;
+}
+
+/**
+ * Host Bridge: DSH host session / agent lifecycle boundary. Core calls these
+ * capability interfaces without touching the Cordis or DSH host session API
+ * directly. Method names may be finalized in the implementation PR; the
+ * responsibility boundaries are fixed by RFC-003 §3.2.
+ */
+export interface HostBridge {
+  /** Probe whether the host-side peer session and tool surface are ready. */
+  peerReady(): Promise<boolean>;
+
+  /** Resolve peer session permissions; a write/approval failure must fail closed. */
+  resolvePermission(request: PeerPermissionRequest): Promise<PermissionResolution>;
+
+  /** Probe the available tool surface for the read-only peer session. */
+  probeTools(): Promise<ProbedToolSurface>;
+
+  /** Submit one peer-triggered turn to the dedicated read-only session. */
+  submitPeerTurn(params: PeerTurnParams): Promise<{
+    turnId: string;
+    messageId: string;
+    /** Cancel this turn; equivalent to `cancelPeerTurn(turnId)`. */
+    cancel(): Promise<void>;
+  }>;
+
+  /**
+   * Subscribe to turn events. Returns an unsubscribe function that MUST be
+   * idempotent; `final` and `error` are terminal for a turnId.
+   */
+  onTurn(handler: (event: TurnEvent) => void): () => void;
+
+  /** Archive a session for rollback, recovery, and reconnect reuse. */
+  archiveSession(sessionId: string): Promise<SessionArchive>;
+}
+
+/** Core inbound message idempotency key. It MUST NOT include host `sessionId`. */
+export interface DedupKey {
+  chatId: string;
+  messageId: string;
+}
+
+/** Three-state DedupStore record required by RFC-003 §7.2. */
+export type DedupStoreState = "inflight" | "done" | "aborted";
+
+export interface DedupRecord {
+  key: DedupKey;
+  state: DedupStoreState;
+  updatedAt: number;
+}
+
+/**
+ * Synchronous thin Core port for inbound `message_id` idempotency. The host
+ * injects the single-writer SQLite implementation behind this port; Core
+ * never binds the key to a mutable host `sessionId`.
+ */
+export interface DedupStore {
+  /** Mark a key `inflight`. A terminal `done` or `aborted` record is not resurrected. */
+  begin(key: DedupKey): DedupRecord;
+
+  /** Conditionally move an `inflight` record to `done`. */
+  complete(key: DedupKey): DedupRecord;
+
+  /** Conditionally move an `inflight` record to `aborted`. */
+  abort(key: DedupKey): DedupRecord;
+
+  /** Return the current record, or `undefined` when the key has not been seen. */
+  get(key: DedupKey): DedupRecord | undefined;
+}
 
 /**
  * Minimal adapter interface a Cordis / DSH IM plugin must implement to join
